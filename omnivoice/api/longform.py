@@ -99,10 +99,11 @@ class LongformManager:
         if policy not in ("auto", "off"):
             raise LongformError('The default_voice flag must be "auto" or "off".')
         lead_seconds = kwargs.pop("lead_seconds", None) or DEFAULT_LEAD_SECONDS
+        target_tokens = kwargs.pop("target_tokens", None)
         settings = parse_longform_settings(
             seed=kwargs.pop("seed", None),
             flow_steps=kwargs.pop("flow_steps", None),
-            target_tokens=kwargs.pop("target_tokens", None),
+            target_tokens=target_tokens,
             boundary_overlap_ms=kwargs.pop("boundary_overlap_ms", None),
             top_p=kwargs.pop("top_p", None),
             top_k=kwargs.pop("top_k", None),
@@ -125,6 +126,7 @@ class LongformManager:
         request = prepare_longform_request(
             self.model,
             self.voice_store,
+            target_tokens=settings.target_tokens,
             language=language,
             inference_lock=self.inference_lock,
             **kwargs,

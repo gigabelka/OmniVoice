@@ -171,8 +171,8 @@ entirely to do the same.
 | `lead_seconds` | float | 90 | 1…120 | Initial synthesis credit in seconds of audio (see [flow control](#8-flow-control-credits)). |
 | `target_tokens` | int | 120 | 32…240 | Segment size in text tokens. Larger = better prosody context, slower first audio. A segment is additionally capped at ~15 s of estimated audio. |
 | `boundary_overlap_ms` | float | 10 | 0…50 | Crossfade between segments in milliseconds. 0 disables. |
-| `flow_steps` | int | adaptive | 4…64 | Decoding steps. Adaptive mode runs 32 and temporarily drops to 16 after a client underrun. |
-| `language` | text | auto | — | Language name or code (e.g. `English`, `ru`, `zh`). Empty = auto-detect. |
+| `flow_steps` | int | adaptive | 4…64 | Decoding steps. Adaptive mode starts with 16 steps for the first segment, then runs 32 and temporarily drops to 16 after a client underrun. |
+| `language` | text | empty | — | Language name or code (e.g. `English`, `ru`, `zh`). Empty = language-agnostic mode (no language tag); it is not language detection. |
 | `top_p`, `top_k`, `win_size`, `tau_r` | — | — | — | Accepted for compatibility but **not supported**: any non-empty value fails with 400 (`sampling_supported` is `false`). |
 
 Numeric fields may be sent as strings (the CosyVoice form format works as-is).
@@ -317,10 +317,12 @@ listener — useful for live playback, and what the built-in player does.
 credit each binary frame immediately with `bytes / 2 / sample_rate` seconds. The transfer
 then runs at synthesis speed without ever stalling.
 
-`{"type":"underrun"}` additionally switches decoding from 32 to 16 steps to catch up
-faster; after **30 s** of stable credited playback the server returns to 32 steps. A fixed
-`flow_steps` request parameter disables this adaptation. `pause`/`resume` stop synthesis
-regardless of credit.
+Adaptive decoding also uses **16 steps for the first segment**, because no audio can be
+played until that segment has finished; subsequent segments use 32 steps. An
+`{"type":"underrun"}` switches decoding back from 32 to 16 steps to catch up faster; after
+**30 s** of stable credited playback the server returns to 32 steps. A fixed `flow_steps`
+request parameter disables this adaptation. `pause`/`resume` stop synthesis regardless of
+credit.
 
 ---
 
@@ -443,6 +445,9 @@ server between events is normal — synthesis of a segment can take tens of seco
   already in flight runs to completion before resources are freed. Its audio is discarded.
 - **Degenerate segments are retried.** If a segment comes out silent or suspiciously short,
   the server retries it (up to 3 attempts) with a re-seeded generation before giving up.
+- **Clean ending.** The model fills a fixed target length, so its last frame can still be
+  loud. At the end of the whole answer the session applies a 0.12 s fade-out and appends
+  0.15 s of silence; intermediate segment junctions keep their normal 10 ms crossfade.
 - **Temp voices are cleaned up.** Profiles made from uploaded clips (`spk_id: "longform-…"`)
   exist only for the lifetime of their session and are never persisted.
 - **Default voice is resolved at session creation.** Changing it mid-session has no effect
@@ -453,10 +458,17 @@ server between events is normal — synthesis of a segment can take tens of seco
   several retries). Use 3–10 second clips; when saving a voice
   ([section 3](#3-saving-and-deleting-voices)), prefer short clips as well.
 - **Text boundaries.** Sentence splits respect `…`, closing quotes/brackets and line breaks;
-  a dot inside `1.5`, `2.0.1`, `03.05.2026` or `example.com` does not end a sentence. If one
-  phrase still exceeds `target_tokens` (or ~15 s of estimated audio), it is split at clause
-  boundaries, then spaces, then characters, so no planned segment exceeds both budgets.
-- **Numbers** are read by the model itself; the server does not rewrite them into words.
+  a dot inside `1.5`, `2.0.1`, `03.05.2026` or `example.com` does not end a sentence. Common
+  Russian abbreviations (`г.`, `ул.`, `д.`, `т. е.`, `и т. д.`) and initials keep the following
+  words in the same phrase, and a colon before a direct quote does not split the sentence.
+  If one phrase still exceeds `target_tokens` (or ~15 s of estimated audio), it is split at
+  clause boundaries, then spaces, then characters, so no planned segment exceeds both
+  budgets. Commas and colons between digits (`1,5`, `10,000`, `12:30`) are never clause
+  boundaries.
+- **Numbers and abbreviations** are read by the model itself; the server does not rewrite
+  them into words. Plain integers are usually read correctly, but compact decimal and postal
+  abbreviation forms are not reliable in Russian. For speech, spell numbers, dates, decimals
+  and abbreviations out in words before sending the request.
 
 ---
 

@@ -130,13 +130,38 @@ def test_split_phrases_decimal_and_abbreviations():
         "У меня 1.5 яблока.",
         "Потом ушёл.",
     ]
-    # Like the CosyVoice reference, a trailing abbreviation before a space
-    # ends a phrase ("и т.д. | лежат тут."), but a dot inside a name does not.
+    # A known Russian abbreviation keeps its following words in one phrase.
     assert split_phrases("Книги, диски и т.д. лежат тут.") == [
-        "Книги, диски и т.д.",
-        "лежат тут.",
+        "Книги, диски и т.д. лежат тут.",
     ]
-    assert split_phrases("См. example.com. Конец.") == ["См.", "example.com.", "Конец."]
+    assert split_phrases("См. example.com. Конец.") == ["См. example.com.", "Конец."]
+    # A dot inside an ASCII name or a number is still not a boundary.
+    assert split_phrases("Открой example.com. Потом закрой.") == [
+        "Открой example.com.",
+        "Потом закрой.",
+    ]
+
+
+def test_split_phrases_russian_postal_abbreviations_and_initials():
+    assert split_phrases("Это случилось в г. Москва, ул. Ленина, д. 5.") == [
+        "Это случилось в г. Москва, ул. Ленина, д. 5."
+    ]
+    assert split_phrases("А. С. Пушкин родился в Москве. Потом была учеба.") == [
+        "А. С. Пушкин родился в Москве.",
+        "Потом была учеба.",
+    ]
+    # A real sentence break after a lower-case word is still recognized.
+    assert split_phrases("Это конец.дальше начало.") == [
+        "Это конец.",
+        "дальше начало.",
+    ]
+
+
+def test_split_phrases_keeps_colon_and_direct_speech_together():
+    assert split_phrases("Он сказал: «Привет!» И ушёл.") == [
+        "Он сказал: «Привет!»",
+        "И ушёл.",
+    ]
 
 
 def test_split_phrases_run_with_closing_marks():
@@ -174,6 +199,25 @@ def test_plan_segments_splits_overbudget_phrase():
     segments = plan_segments([phrase], lambda t: len(t), target_tokens=20)
     assert all(len(segment) <= 20 for segment in segments)
     assert len(segments) >= 3
+
+
+def test_plan_segments_does_not_split_decimal_or_thousands_comma():
+    phrase = (
+        "Сегодня мы получили 10,5 миллиона рублей, "
+        "а завтра ожидаем ещё 20,5 миллиона рублей, "
+        "и это только начало."
+    )
+    segments = plan_segments(
+        [phrase],
+        lambda text: max(1, len(text.split())),
+        target_tokens=12,
+    )
+    assert len(segments) > 1
+    joined = " ".join(segments)
+    assert "10,5" in joined
+    assert "20,5" in joined
+    assert all("10," not in segment or "10,5" in segment for segment in segments)
+    assert all("20," not in segment or "20,5" in segment for segment in segments)
 
 
 def test_plan_segments_cjk_join_without_spaces():
@@ -241,14 +285,31 @@ def _sine(seconds, freq):
 
 
 def test_emit_segment_keeps_samples_within_segment():
-    """A single segment passes the frame pipeline without sample loss."""
+    """A mid-segment frame pipeline loses no samples (only its boundary carry is held)."""
+    session = _sine_session(boundary_overlap_ms=10)
+    sine = _sine(3.0, 220)
+    session._synthesize_with_retries = lambda segment, steps: sine.copy()
+    session._emit_segment(PlannedSegment(0, "x"), final_segment=False, steps=32)
+    out = _drained_audio(session)
+    assert len(out) == len(sine) - session._boundary_overlap
+    np.testing.assert_allclose(out, sine[: len(out)], atol=1e-3)
+
+
+def test_final_segment_fades_and_pads_the_tail():
+    """The fixed-length model's hot final frame gets a release and zero padding."""
     session = _sine_session(boundary_overlap_ms=10)
     sine = _sine(3.0, 220)
     session._synthesize_with_retries = lambda segment, steps: sine.copy()
     session._emit_segment(PlannedSegment(0, "x"), final_segment=True, steps=32)
     out = _drained_audio(session)
-    assert len(out) == len(sine)
-    np.testing.assert_allclose(out, sine, atol=1e-3)
+    fade = session._final_fade_samples
+    pad = session._final_pad_samples
+    assert len(out) == len(sine) + pad
+    np.testing.assert_allclose(
+        out[: len(sine) - fade], sine[: len(sine) - fade], atol=1e-3
+    )
+    assert abs(out[-pad - 1]) < 1e-6
+    np.testing.assert_allclose(out[-pad:], 0.0, atol=1e-6)
 
 
 def test_emit_segment_crossfades_only_at_boundary():
@@ -261,7 +322,7 @@ def test_emit_segment_crossfades_only_at_boundary():
     session._emit_segment(PlannedSegment(0, "x"), final_segment=False, steps=32)
     session._emit_segment(PlannedSegment(1, "y"), final_segment=True, steps=32)
     out = _drained_audio(session)
-    assert len(out) == len(first) + len(second) - overlap
+    assert len(out) == len(first) + len(second) - overlap + session._final_pad_samples
     # Everything before the junction is the first segment, unchanged.
     np.testing.assert_allclose(
         out[: len(first) - overlap], first[: len(first) - overlap], atol=1e-3
@@ -270,6 +331,26 @@ def test_emit_segment_crossfades_only_at_boundary():
     seam = out[len(first) - overlap : len(first)]
     assert np.max(np.abs(seam - first[len(first) - overlap :])) > 0.01
     assert np.max(np.abs(seam - second[:overlap])) > 0.01
+
+
+def test_adaptive_mode_uses_fast_steps_for_first_segment_only():
+    """First audio does not wait for a full-quality first segment."""
+    session = _sine_session(boundary_overlap_ms=10)
+    assert session._flow_steps_for_next_segment() == (True, session.fast_steps)
+    assert session._flow_steps_for_next_segment() == (False, session.full_steps)
+    session.report_underrun()
+    assert session._flow_steps_for_next_segment() == (True, session.fast_steps)
+
+
+def test_fixed_flow_steps_disables_startup_fast_and_underrun():
+    request = SimpleNamespace(sample_rate=24000, est_seconds=[3.0])
+    session = LongformSession(
+        request,
+        settings=LongformSettings(seed=1, boundary_overlap_ms=10, flow_steps=48),
+    )
+    assert session._flow_steps_for_next_segment() == (False, 48)
+    session.report_underrun()
+    assert session._flow_steps_for_next_segment() == (False, 48)
 
 
 # ---------------------------------------------------------------------------
@@ -493,6 +574,33 @@ def test_save_voice_and_run_session(api, tmp_path):
     )
     assert len(audio) > 1000
     assert len(audio) / 2 / 24000 >= 0.8
+
+
+def test_target_tokens_reaches_longform_planner(api):
+    client, manager, _model = api
+    manager.voice_store.save("anna", _prompt())
+    text = (
+        "Первое короткое предложение. "
+        "Второе короткое предложение. "
+        "Третье короткое предложение."
+    )
+    counts = {}
+    for target_tokens in (32, 120):
+        response = client.post(
+            "/longform/sessions",
+            data={
+                "tts_text": text,
+                "mode": "zero_shot",
+                "spk_id": "anna",
+                "target_tokens": target_tokens,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["settings"]["target_tokens"] == target_tokens
+        session, error = manager.claim(response.json()["session_id"])
+        assert error is None
+        counts[target_tokens] = len(session.request.segments)
+    assert counts[32] > counts[120]
 
 
 def test_default_voice_flow(api):

@@ -66,6 +66,11 @@ MAX_SEED = 2**31 - 1
 FAST_MODE_STABLE_SECONDS = 30.0
 SYNTH_ATTEMPTS = 5
 FRAME_SECONDS = 0.25
+# The model fills its fixed target length, so a segment can end on a loud frame.
+# Give only the end of the whole answer a short release and trailing silence;
+# intermediate junctions already have their own crossfade.
+FINAL_FADE_SECONDS = 0.12
+FINAL_PAD_SECONDS = 0.15
 # Segments are capped well below the 30 s generation limit: in one masked-diffusion
 # pass the model reads multi-sentence segments of 20-30 s unreliably and can drop
 # words. 15 s (3-4 sentences) matches the chunk size the model's own chunked
@@ -275,22 +280,108 @@ _POUNC = ".?!;:…。？！；："
 _CLOSING = '"”»’)]}」』）】》'
 _TERMINAL = "."
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]")
-_CLAUSE_SPLIT_RE = re.compile(r"(?<=[,;:—–，、])")
+# Common Russian abbreviations whose trailing dot is not a sentence boundary.
+# Without this list the planner treats "г. Москва" as two sentences (or as
+# separate segments), and the synthesis model has to guess what the fragment
+# means. Single-letter entries also cover spaced forms such as "т. е.".
+_RU_ABBREVIATIONS = frozenset(
+    {
+        "г",
+        "гг",
+        "д",
+        "е",
+        "им",
+        "кв",
+        "коп",
+        "корп",
+        "млн",
+        "млрд",
+        "наб",
+        "обл",
+        "оф",
+        "пер",
+        "пл",
+        "пос",
+        "пр",
+        "просп",
+        "пгт",
+        "р-н",
+        "рис",
+        "руб",
+        "с",
+        "см",
+        "ср",
+        "стр",
+        "табл",
+        "т",
+        "тыс",
+        "ул",
+        "чел",
+        "экз",
+    }
+)
+
+
+def _abbreviation_before(text, position):
+    """Whether a dot at ``position`` closes a Russian abbreviation."""
+    start = position - 1
+    while start >= 0 and (text[start].isalpha() or text[start] == "-"):
+        start -= 1
+    word = text[start + 1 : position]
+    if not word or not word.casefold().strip("abcdefghijklmnopqrstuvwxyz"):
+        return False
+    lowered = word.casefold().replace("ё", "е")
+    if lowered in _RU_ABBREVIATIONS:
+        return True
+    # Initials such as "А. С. Пушкин": one upper-case Cyrillic letter followed by
+    # another upper-case letter or an initial. Lower-case letters after a full
+    # stop remain sentence boundaries.
+    if len(word) == 1 and word.isupper():
+        cursor = position + 1
+        while cursor < len(text) and text[cursor] in " \t":
+            cursor += 1
+        return cursor < len(text) and text[cursor].isupper()
+    return False
 
 
 def _dot_inside_token(text, position):
     """Whether ``.`` / ``:`` at position joins parts of one number or name."""
     if position <= 0 or position >= len(text) - 1:
         return False
+    # Check abbreviations even when the dot is followed by a space: "г. Москва",
+    # "т. е.", "См. example.com" must not become isolated one-word phrases.
+    if text[position] == "." and _abbreviation_before(text, position):
+        return True
     left, right = text[position - 1], text[position + 1]
     if not (left.isalnum() and right.isalnum()):
         return False
     if left.isdigit() and right.isdigit():
         return True
-    if left.isascii() and right.isascii():
-        return True
-    # Russian abbreviations such as "т.е." and "т.д." stay in one utterance.
-    return left.islower() and right.islower()
+    return bool(left.isascii() and right.isascii())
+
+
+def _split_clauses(text):
+    """Split after clause punctuation without breaking decimal/thousands commas."""
+    clauses = []
+    start = 0
+    for index, char in enumerate(text):
+        if char not in ",;:—–，、":
+            continue
+        # "1,5", "10,000" and "12:30" are parts of one number, not clauses.
+        if (
+            0 < index < len(text) - 1
+            and text[index - 1].isdigit()
+            and text[index + 1].isdigit()
+        ):
+            continue
+        clause = text[start : index + 1].strip()
+        if clause:
+            clauses.append(clause)
+        start = index + 1
+    tail = text[start:].strip()
+    if tail:
+        clauses.append(tail)
+    return clauses
 
 
 def _has_terminal(piece):
@@ -320,6 +411,15 @@ def split_phrases(text):
             if char in ".:" and _dot_inside_token(text, index):
                 index += 1
                 continue
+            # A colon introducing a direct quote is not an utterance boundary:
+            # "Он сказал: «Привет!»" should be synthesized as one sentence.
+            if char == ":":
+                cursor = index + 1
+                while cursor < length and text[cursor] in " \t":
+                    cursor += 1
+                if cursor < length and text[cursor] in "«\"„“'":
+                    index += 1
+                    continue
             # Keep a run such as "?!" together with closing quotes and
             # brackets (`!»`, `?)`) so the closing mark does not begin the
             # next phrase.
@@ -379,7 +479,7 @@ def _split_phrase_to_budget(
 
     if not over(text):
         return [text]
-    clauses = [part.strip() for part in _CLAUSE_SPLIT_RE.split(text) if part.strip()]
+    clauses = _split_clauses(text)
     if len(clauses) == 1:
         clauses = [part for part in text.split() if part]
     if len(clauses) > 1:
@@ -860,6 +960,7 @@ class LongformSession:
         self.credit = self.lead_seconds
         self.paused = False
         self.fast_mode = False
+        self._startup_fast_pending = True
         self.fast_played_seconds = 0.0
         self.cancelled = False
         self.started = False
@@ -874,6 +975,12 @@ class LongformSession:
         self._thread = None
         self._boundary_overlap = max(
             0, int(round(self.sample_rate * self.settings.boundary_overlap_seconds))
+        )
+        self._final_fade_samples = max(
+            0, int(round(self.sample_rate * FINAL_FADE_SECONDS))
+        )
+        self._final_pad_samples = max(
+            0, int(round(self.sample_rate * FINAL_PAD_SECONDS))
         )
         self.finished_at = None
 
@@ -989,6 +1096,13 @@ class LongformSession:
             steps = self.fixed_flow_steps
         else:
             with self.condition:
+                # Start quickly: the first sentence alone is synthesized before
+                # any audio can be played, so use the fast decoder for it.
+                # Later segments return to full quality unless an underrun
+                # explicitly puts the session back into fast mode.
+                if self._startup_fast_pending:
+                    self._startup_fast_pending = False
+                    return self.fast_steps < self.full_steps, self.fast_steps
                 if (
                     self.fast_mode
                     and self.fast_played_seconds >= FAST_MODE_STABLE_SECONDS
@@ -1004,6 +1118,21 @@ class LongformSession:
         ramp = np.linspace(0.0, np.pi / 2, overlap, dtype=np.float32)
         mixed = previous[:overlap] * np.cos(ramp) + current[:overlap] * np.sin(ramp)
         return np.concatenate([mixed, previous[overlap:], current[overlap:]])
+
+    def _apply_final_release(self, samples):
+        """Fade and pad the end of the complete answer, not every segment."""
+        samples = np.asarray(samples, dtype=np.float32).copy()
+        if samples.size == 0:
+            return samples
+        fade = min(self._final_fade_samples, samples.size // 2)
+        if fade > 0:
+            ramp = np.linspace(1.0, 0.0, fade, dtype=np.float32)
+            samples[-fade:] *= ramp
+        if self._final_pad_samples > 0:
+            samples = np.concatenate(
+                [samples, np.zeros(self._final_pad_samples, dtype=np.float32)]
+            )
+        return samples
 
     def _synthesize_with_retries(self, segment, steps):
         """Synthesize one segment, retrying degenerate results with a new seed."""
@@ -1046,6 +1175,8 @@ class LongformSession:
         samples = self._synthesize_with_retries(segment, steps)
         if samples is None:
             return
+        if final_segment:
+            samples = self._apply_final_release(samples)
         frame_size = max(1, round(self.sample_rate * FRAME_SECONDS))
         overlap = self._boundary_overlap
         offset = 0
