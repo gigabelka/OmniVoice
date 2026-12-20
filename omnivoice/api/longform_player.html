@@ -1,0 +1,732 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OmniVoice — Long text</title>
+<style>
+  :root {
+    color-scheme: dark;
+    font-family: system-ui, sans-serif;
+    --page: #0b0f14;
+    --card: #151b23;
+    --field: #0f141b;
+    --border: #344050;
+    --text: #e8edf3;
+    --muted: #9aa7b6;
+    --accent: #3b82f6;
+    --status: #1c2633;
+  }
+  body { margin: 0; padding: 20px; background: var(--page); color: var(--text); }
+  main { max-width: 900px; margin: 0 auto; background: var(--card); border: 1px solid #263140; border-radius: 12px; padding: 20px 24px; box-shadow: 0 2px 12px #0008; }
+  h1 { font-size: 1.25rem; margin: 0 0 4px; }
+  .hint { color: var(--muted); margin: 0 0 18px; font-size: .9rem; }
+  label { display: block; font-weight: 600; margin: 12px 0 4px; }
+  textarea, input[type=text], select { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid var(--border); border-radius: 6px; font: inherit; background: var(--field); color: var(--text); }
+  textarea { min-height: 180px; resize: vertical; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .advanced { margin-top: 16px; padding: 10px 14px 14px; border: 1px solid #263140; border-radius: 8px; background: #111720; }
+  .advanced summary { cursor: pointer; font-weight: 600; }
+  .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+  .settings-group { grid-column: 1 / -1; margin: 14px 0 0; padding-top: 10px; border-top: 1px solid #263140; color: var(--muted); font-size: .8rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+  .settings-group:first-child { margin-top: 8px; padding-top: 0; border-top: 0; }
+  .field-hint { margin-top: 3px; color: var(--muted); font-size: .78rem; }
+  .voice-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+  #voiceName { margin-top: 8px; }
+  #setDefault { margin-top: 8px; }
+  .readonly { align-self: end; padding-bottom: 8px; color: var(--muted); font-size: .85rem; line-height: 1.45; }
+  .settings-actions { display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
+  .hidden { display: none !important; }
+  .controls { display: flex; gap: 10px; align-items: center; margin-top: 18px; flex-wrap: wrap; }
+  button { padding: 9px 18px; border: 0; border-radius: 6px; font: inherit; font-weight: 600; cursor: pointer; background: var(--accent); color: #fff; }
+  button.secondary { background: #2a3441; color: var(--text); }
+  button.danger { background: #7f1d1d; color: #ffd9d9; }
+  button:disabled { opacity: .5; cursor: default; }
+  .status { margin-top: 16px; padding: 12px; border-radius: 8px; background: var(--status); min-height: 1.3em; }
+  .status.error { background: #3b1d22; color: #ffb4b4; }
+  .segment { margin-top: 8px; color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
+  .meter { height: 8px; border-radius: 4px; background: #28323f; margin-top: 10px; overflow: hidden; }
+  .meter > div { height: 100%; width: 0; background: var(--accent); transition: width .1s linear; }
+  @media (max-width: 650px) { .row, .settings-grid { grid-template-columns: 1fr; } body { padding: 8px; } main { padding: 16px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Long text with continuous playback</h1>
+  <p class="hint">The server synthesizes ahead in small pieces. The player keeps a buffer and starts the next piece on the audio clock, without inserting pauses between pieces. Reference audio: 3–10 seconds works best.</p>
+
+  <label for="text">Text to synthesize</label>
+  <textarea id="text" placeholder="Paste a long text here."></textarea>
+
+  <div class="row">
+    <div>
+      <label for="mode">Synthesis mode</label>
+      <select id="mode"></select>
+    </div>
+    <div id="savedRow" class="hidden">
+      <label for="savedVoice">Saved voice</label>
+      <select id="savedVoice"><option value="">Use reference audio</option></select>
+      <input id="voiceName" type="text" placeholder="Voice name for Save voice">
+      <div class="voice-actions">
+        <button id="saveVoice" type="button" class="secondary">Save voice</button>
+        <button id="deleteVoice" type="button" class="secondary danger">Delete voice</button>
+        <button id="setDefault" type="button" class="secondary">Use by default</button>
+      </div>
+      <div id="defaultVoiceHint" class="field-hint"></div>
+    </div>
+  </div>
+
+  <div id="referenceRow" class="hidden">
+    <label for="reference">Reference audio (at least 16 kHz, up to 30 seconds)</label>
+    <input id="reference" type="file" accept="audio/*">
+    <div id="transcriptRow">
+      <label for="promptText">Reference transcript</label>
+      <input id="promptText" type="text" placeholder="Exact words spoken in the reference audio.">
+    </div>
+  </div>
+
+  <div id="instructionRow" class="hidden">
+    <label for="instructText">Voice attributes</label>
+    <input id="instructText" type="text" placeholder="Voice attributes, e.g. female, young adult, British accent.">
+  </div>
+
+  <details class="advanced">
+    <summary>Generation settings</summary>
+    <div class="settings-grid">
+      <div class="settings-group">Reproducibility</div>
+      <div>
+        <label for="seed">Seed</label>
+        <input id="seed" type="number" min="0" max="2147483647" step="1" placeholder="Random">
+        <div class="field-hint">Clear for a random seed; the used value is shown below.</div>
+      </div>
+      <div>
+        <label for="language">Language (optional)</label>
+        <select id="language"><option value="">Auto</option></select>
+        <div class="field-hint">Keep Auto to let the model detect the language.</div>
+      </div>
+
+      <div class="settings-group">Speed and fidelity</div>
+      <div>
+        <label for="flowSteps">Synthesis quality</label>
+        <select id="flowSteps"></select>
+        <div class="field-hint">Decoding steps: more steps refine detail, fewer steps run faster.</div>
+      </div>
+      <div>
+        <label for="targetTokens">Segment size (tokens)</label>
+        <input id="targetTokens" type="number" min="32" max="240" step="1" value="120">
+        <div class="field-hint">Larger segments keep more prosody context; smaller segments start sooner.</div>
+      </div>
+      <div>
+        <label for="boundaryOverlapMs">Boundary overlap (ms)</label>
+        <input id="boundaryOverlapMs" type="number" min="0" max="50" step="1" value="10">
+        <div class="field-hint">Crossfade between segments. Too little may click, too much may smear.</div>
+      </div>
+
+      <div class="settings-group">Playback</div>
+      <div>
+        <label for="startBuffer">Start buffer</label>
+        <select id="startBuffer">
+          <option value="auto" selected>Auto (adaptive)</option>
+          <option value="fast">Fast start</option>
+          <option value="smooth">Smooth start</option>
+        </select>
+        <div class="field-hint">Auto begins quickly and remembers to use a larger buffer if the audio ran dry early in a past session.</div>
+      </div>
+
+      <div class="settings-group">Model (read-only)</div>
+      <div id="modelInfo" class="readonly">Precision and backend are shown after loading options.</div>
+      <div id="sessionInfo" class="readonly"></div>
+    </div>
+    <div class="settings-actions">
+      <button id="resetSettings" type="button" class="secondary">Reset defaults</button>
+    </div>
+  </details>
+
+  <div class="controls">
+    <button id="generate">Generate</button>
+    <button id="pause" class="secondary" disabled>Pause</button>
+    <button id="stop" class="secondary" disabled>Stop</button>
+  </div>
+
+  <div id="status" class="status">Ready.</div>
+  <div id="segment" class="segment"></div>
+  <div class="meter" title="Buffered audio"><div id="bufferBar"></div></div>
+</main>
+<script>
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const textEl = $('text'), modeEl = $('mode'), flowStepsEl = $('flowSteps');
+  const seedEl = $('seed'), languageEl = $('language');
+  const targetTokensEl = $('targetTokens'), boundaryOverlapEl = $('boundaryOverlapMs');
+  const modelInfoEl = $('modelInfo'), sessionInfoEl = $('sessionInfo');
+  const resetSettingsBtn = $('resetSettings'), startBufferEl = $('startBuffer');
+  const savedRow = $('savedRow'), savedEl = $('savedVoice'), referenceRow = $('referenceRow');
+  const voiceNameEl = $('voiceName'), saveVoiceBtn = $('saveVoice'), deleteVoiceBtn = $('deleteVoice');
+  const setDefaultBtn = $('setDefault'), defaultVoiceHint = $('defaultVoiceHint');
+  const referenceEl = $('reference'), transcriptRow = $('transcriptRow'), promptEl = $('promptText');
+  const instructionRow = $('instructionRow'), instructEl = $('instructText');
+  const generateBtn = $('generate'), pauseBtn = $('pause'), stopBtn = $('stop');
+  const statusEl = $('status'), segmentEl = $('segment'), bufferBar = $('bufferBar');
+  let options = { modes: [], saved_voices: [], default_voice: '', languages: [], steps: { default: 32, fast: 16 }, limits: {} };
+  let player = null;
+  const BUFFER_FAST_START_SECONDS = 2.5;
+  const BUFFER_SMOOTH_START_SECONDS = 5;
+  const BUFFER_MAX_SECONDS = 10;
+  const BUFFER_RECOVERY_SECONDS = 30;
+  const BUFFER_SHRINK_SECONDS = 10;
+  const EARLY_UNDERRUN_SECONDS = 15;
+  const CLEAN_SESSIONS_TO_RELAX = 5;
+  const START_MODE_STORAGE_KEY = 'longform_start_buffer_mode';
+  const CLEAN_SESSIONS_STORAGE_KEY = 'longform_clean_sessions';
+  const SETTING_LIMITS = [
+    [targetTokensEl, 'target_tokens'], [boundaryOverlapEl, 'boundary_overlap_ms'],
+  ];
+
+  function setStatus(message, isError) {
+    statusEl.textContent = message;
+    statusEl.classList.toggle('error', Boolean(isError));
+  }
+
+  function readStoredMode() {
+    try { return window.localStorage.getItem(START_MODE_STORAGE_KEY); } catch (error) { return null; }
+  }
+
+  function writeStoredMode(value) {
+    try { window.localStorage.setItem(START_MODE_STORAGE_KEY, value); } catch (error) { /* storage unavailable */ }
+  }
+
+  function readCleanSessions() {
+    try { return parseInt(window.localStorage.getItem(CLEAN_SESSIONS_STORAGE_KEY), 10) || 0; } catch (error) { return 0; }
+  }
+
+  function writeCleanSessions(count) {
+    try { window.localStorage.setItem(CLEAN_SESSIONS_STORAGE_KEY, String(count)); } catch (error) { /* storage unavailable */ }
+  }
+
+  function effectiveStartMode() {
+    const chosen = startBufferEl.value;
+    if (chosen === 'fast' || chosen === 'smooth') return chosen;
+    return readStoredMode() === 'smooth' ? 'smooth' : 'fast';
+  }
+
+  function startTargetSeconds() {
+    return effectiveStartMode() === 'smooth' ? BUFFER_SMOOTH_START_SECONDS : BUFFER_FAST_START_SECONDS;
+  }
+
+  function recordSessionOutcome(state) {
+    if (startBufferEl.value !== 'auto') return;
+    if (state.hadUnderrun) {
+      if (state.hadEarlyUnderrun && state.startMode === 'fast') {
+        writeStoredMode('smooth');
+      }
+      writeCleanSessions(0);
+      return;
+    }
+    if (readStoredMode() === 'smooth') {
+      const clean = readCleanSessions() + 1;
+      if (clean >= CLEAN_SESSIONS_TO_RELAX) {
+        writeStoredMode('fast');
+        writeCleanSessions(0);
+      } else {
+        writeCleanSessions(clean);
+      }
+    }
+  }
+
+  function buildFlowStepsChoices() {
+    const limits = (options.limits || {}).flow_steps || { min: 4, max: 64 };
+    const steps = options.steps || { default: 32, fast: 16 };
+    const min = Math.max(1, parseInt(limits.min, 10) || 4);
+    const max = Math.max(min, parseInt(limits.max, 10) || 64);
+    const html = ['<option value="auto">Auto (adaptive)</option>'];
+    for (let value = max; value >= min; value -= 1) {
+      let label = `${value} steps`;
+      if (value === steps.default) label += ' (default)';
+      else if (value === steps.fast) label += ' (fast)';
+      else if (value === min) label += ' - minimum quality, fastest';
+      else if (value === max) label += ' - maximum quality';
+      html.push(`<option value="${value}">${label}</option>`);
+    }
+    flowStepsEl.innerHTML = html.join('');
+  }
+
+  function applyLimits() {
+    const limits = options.limits || {};
+    for (const [element, key] of SETTING_LIMITS) {
+      const limit = limits[key];
+      if (!limit) continue;
+      element.min = limit.min;
+      element.max = limit.max;
+      element.step = limit.step;
+    }
+    const seedRange = options.seed_range;
+    if (seedRange) {
+      seedEl.min = seedRange.min;
+      seedEl.max = seedRange.max;
+    }
+  }
+
+  function renderModelInfo() {
+    const model = options.model || {};
+    const parts = [];
+    if (model.engine) parts.push(`Engine: ${model.engine}.`);
+    parts.push(`Precision: ${model.precision || 'unknown'}.`);
+    modelInfoEl.textContent = `${parts.join(' ')} Read-only; change these in server startup settings.`;
+  }
+
+  function applySettingsDefaults() {
+    const defaults = options.defaults || {};
+    startBufferEl.value = 'auto';
+    writeStoredMode('fast');
+    writeCleanSessions(0);
+    seedEl.value = defaults.seed != null ? defaults.seed : '';
+    flowStepsEl.value = defaults.flow_steps != null ? String(defaults.flow_steps) : 'auto';
+    if (defaults.target_tokens != null) targetTokensEl.value = defaults.target_tokens;
+    if (defaults.boundary_overlap_ms != null) boundaryOverlapEl.value = defaults.boundary_overlap_ms;
+    sessionInfoEl.textContent = '';
+    applyLimits();
+    renderModelInfo();
+  }
+
+  function updateVisibility() {
+    const mode = modeEl.value;
+    const zeroSaved = mode === 'zero_shot' && savedEl.value !== '';
+    const crossSaved = mode === 'cross_lingual' && savedEl.value !== '';
+    savedRow.classList.toggle('hidden', !(mode === 'zero_shot' || mode === 'cross_lingual'));
+    const needsReference = mode === 'instruct2' || (mode === 'zero_shot' && !zeroSaved)
+      || (mode === 'cross_lingual' && !crossSaved);
+    referenceRow.classList.toggle('hidden', !needsReference);
+    transcriptRow.classList.toggle('hidden', !(mode === 'zero_shot' && !zeroSaved));
+    instructionRow.classList.toggle('hidden', mode !== 'instruct2');
+  }
+
+  function renderDefaultVoice() {
+    const defaultVoice = options.default_voice || '';
+    for (const option of savedEl.options) {
+      if (!option.value) { option.textContent = 'Use reference audio'; continue; }
+      option.textContent = option.value === defaultVoice ? `${option.value} (default)` : option.value;
+    }
+    const willClear = savedEl.value !== '' && savedEl.value === defaultVoice;
+    setDefaultBtn.textContent = willClear ? 'Clear default' : 'Use by default';
+    defaultVoiceHint.textContent = defaultVoice
+      ? `Default voice: ${defaultVoice}. It is used whenever no saved voice is selected, including API requests.`
+      : 'No default voice; requests without a saved voice use the reference audio.';
+  }
+
+  function refreshSavedVoiceChoices(preferred) {
+    const defaultVoice = options.default_voice || '';
+    const previous = preferred !== undefined ? preferred : savedEl.value;
+    savedEl.innerHTML = '<option value="">Use reference audio</option>';
+    for (const voice of options.saved_voices) {
+      const option = document.createElement('option');
+      option.value = voice;
+      option.textContent = voice;
+      savedEl.appendChild(option);
+    }
+    const candidates = [previous, defaultVoice];
+    savedEl.value = '';
+    for (const candidate of candidates) {
+      if (candidate && [...savedEl.options].some((option) => option.value === candidate)) {
+        savedEl.value = candidate;
+        break;
+      }
+    }
+    updateVisibility();
+    renderDefaultVoice();
+  }
+
+  async function loadOptions() {
+    try {
+      const response = await fetch('/longform/options');
+      if (!response.ok) throw new Error('Could not load modes.');
+      options = await response.json();
+      modeEl.innerHTML = '';
+      for (const mode of options.modes) {
+        const option = document.createElement('option');
+        option.value = mode.value;
+        option.textContent = mode.label;
+        modeEl.appendChild(option);
+      }
+      const preferred = options.modes.find((mode) => mode.value === 'zero_shot');
+      if (preferred) modeEl.value = preferred.value;
+      languageEl.innerHTML = '<option value="">Auto</option>';
+      for (const language of options.languages || []) {
+        const option = document.createElement('option');
+        option.value = language;
+        option.textContent = language;
+        languageEl.appendChild(option);
+      }
+      buildFlowStepsChoices();
+      refreshSavedVoiceChoices(options.default_voice || '');
+      updateVisibility();
+      applySettingsDefaults();
+    } catch (error) {
+      setStatus(error.message, true);
+    }
+  }
+
+  function decodePcm(data) {
+    const usable = data.byteLength - (data.byteLength % 2);
+    const source = new Int16Array(data, 0, usable / 2);
+    const samples = new Float32Array(source.length);
+    for (let i = 0; i < source.length; i += 1) samples[i] = source[i] / 32768;
+    return samples;
+  }
+
+  function sendJson(message) {
+    if (player && player.ws && player.ws.readyState === WebSocket.OPEN) {
+      player.ws.send(JSON.stringify(message));
+    }
+  }
+
+  function bufferedSeconds() {
+    if (!player) return 0;
+    return (player.queuedSamples + Math.max(0, player.nextTime - player.context.currentTime) * player.sampleRate) / player.sampleRate;
+  }
+
+  function cleanupPlayer(closeContext) {
+    if (!player) return;
+    player.stopping = true;
+    const current = player;
+    player = null;
+    if (current.timer) window.clearInterval(current.timer);
+    if (current.abort) current.abort.abort();
+    if (current.ws && current.ws.readyState <= WebSocket.OPEN) {
+      try { current.ws.send(JSON.stringify({ type: 'cancel' })); } catch (error) { /* ignore */ }
+      try { current.ws.close(); } catch (error) { /* ignore */ }
+    }
+    for (const source of current.sources) {
+      try { source.onended = null; source.stop(); } catch (error) { /* ignore */ }
+    }
+    current.sources.clear();
+    if (closeContext && current.context) current.context.close().catch(() => {});
+    generateBtn.disabled = false;
+    pauseBtn.disabled = true;
+    pauseBtn.textContent = 'Pause';
+    stopBtn.disabled = true;
+    bufferBar.style.width = '0%';
+  }
+
+  function finishIfDone() {
+    if (!player || !player.serverDone) return;
+    if (player.queue.length === 0 && player.sources.size === 0) {
+      recordSessionOutcome(player);
+      setStatus('Finished.');
+      segmentEl.textContent = '';
+      pauseBtn.disabled = true;
+      stopBtn.disabled = true;
+      const context = player.context;
+      player.stopping = true;
+      const current = player;
+      player = null;
+      window.clearInterval(current.timer);
+      if (context) context.close().catch(() => {});
+      generateBtn.disabled = false;
+      bufferBar.style.width = '0%';
+    }
+  }
+
+  function pump() {
+    if (!player || player.paused || player.stopping) return;
+    const state = player;
+    const context = state.context;
+    const now = context.currentTime;
+    if (state.serverDone && state.queue.length === 0 && state.sources.size === 0) {
+      finishIfDone();
+      return;
+    }
+    if (state.started && state.nextTime <= now && state.sources.size === 0) {
+      state.started = false;
+      state.hadUnderrun = true;
+      if (state.playedAt != null && now - state.playedAt <= EARLY_UNDERRUN_SECONDS) state.hadEarlyUnderrun = true;
+      const repeated = state.lastUnderrunAt != null && now - state.lastUnderrunAt <= EARLY_UNDERRUN_SECONDS;
+      if (repeated) {
+        state.target = Math.min(BUFFER_MAX_SECONDS, state.target * 1.75);
+      }
+      state.lastUnderrunAt = now;
+      state.nextShrinkAt = now + BUFFER_RECOVERY_SECONDS;
+      sendJson({ type: 'underrun' });
+      if (state.hadEarlyUnderrun && startBufferEl.value === 'auto' && state.startMode === 'fast'
+          && readStoredMode() !== 'smooth') {
+        writeStoredMode('smooth');
+        writeCleanSessions(0);
+        setStatus('Buffer ran low at the start; later sessions will begin with a larger buffer. Buffering…');
+      } else {
+        setStatus('Buffering…');
+      }
+      if (state.serverDone && state.queue.length === 0) { finishIfDone(); return; }
+    }
+    if (state.started && state.nextShrinkAt && now >= state.nextShrinkAt && state.target > BUFFER_FAST_START_SECONDS) {
+      state.target = Math.max(BUFFER_FAST_START_SECONDS, state.target - 0.5);
+      state.nextShrinkAt = now + BUFFER_SHRINK_SECONDS;
+    }
+    if (!state.started) {
+      const queued = state.queue.reduce((total, frame) => total + frame.samples.length, 0) / state.sampleRate;
+      if (queued < state.target && !state.serverDone) return;
+      state.started = true;
+      state.nextTime = now + 0.05;
+      if (state.playedAt == null) state.playedAt = now;
+      setStatus(state.segmentsTotal ? `Playing segment ${state.segmentIndex + 1} of ${state.segmentsTotal}.` : 'Playing.');
+    }
+    while (state.queue.length) {
+      const frame = state.queue.shift();
+      state.queuedSamples -= frame.samples.length;
+      const buffer = context.createBuffer(1, frame.samples.length, state.sampleRate);
+      buffer.copyToChannel(frame.samples, 0);
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      const startAt = Math.max(state.nextTime, context.currentTime + 0.005);
+      source.start(startAt);
+      state.nextTime = startAt + buffer.duration;
+      state.sources.add(source);
+      source.onended = () => {
+        if (!player || player !== state || state.stopping) return;
+        state.sources.delete(source);
+        sendJson({ type: 'credit', seconds: buffer.duration });
+        finishIfDone();
+      };
+    }
+  }
+
+  function enqueueAudio(data) {
+    if (!player || player.stopping) return;
+    const samples = decodePcm(data);
+    if (!samples.length) return;
+    player.queue.push({ samples });
+    player.queuedSamples += samples.length;
+    pump();
+  }
+
+  function onServerEvent(message) {
+    if (!player) return;
+    if (message.type === 'started') {
+      player.sampleRate = message.sample_rate || player.sampleRate;
+      player.segmentsTotal = message.segments || 0;
+      const settings = message.settings;
+      if (settings) {
+        const sampling = settings.sampling || {};
+        const samplingParts = ['top_p', 'top_k', 'win_size', 'tau_r']
+          .filter((key) => sampling[key] != null)
+          .map((key) => `${key}=${sampling[key]}`);
+        const samplingText = samplingParts.length ? `; sampling ${samplingParts.join(', ')}` : '';
+        sessionInfoEl.textContent = `This session: seed ${settings.seed}; segment ${settings.target_tokens} tokens; overlap ${settings.boundary_overlap_ms} ms${samplingText}.`;
+      }
+      setStatus('Synthesizing…');
+    } else if (message.type === 'segment') {
+      if (message.state === 'start') {
+        player.segmentIndex = message.index;
+        segmentEl.textContent = message.text;
+        const steps = message.flow_steps ? ` Steps: ${message.flow_steps}.` : '';
+        setStatus(player.segmentsTotal ? `Synthesizing segment ${message.index + 1} of ${player.segmentsTotal}.${steps}` : `Synthesizing…${steps}`);
+      }
+    } else if (message.type === 'done') {
+      player.serverDone = true;
+      setStatus('Server finished, playing buffered audio…');
+      finishIfDone();
+      pump();
+    } else if (message.type === 'cancelled') {
+      setStatus('Cancelled.');
+    } else if (message.type === 'error') {
+      cleanupPlayer(true);
+      setStatus(message.message || 'Speech synthesis failed.', true);
+    }
+  }
+
+  async function startGeneration() {
+    if (player) return;
+    const text = textEl.value.trim();
+    if (!text) { setStatus('Enter text to synthesize.', true); return; }
+    const mode = modeEl.value;
+    const zeroSaved = mode === 'zero_shot' && savedEl.value !== '';
+    const crossSaved = mode === 'cross_lingual' && savedEl.value !== '';
+    const needsReference = mode === 'instruct2' || (mode === 'zero_shot' && !zeroSaved)
+      || (mode === 'cross_lingual' && !crossSaved);
+    if (needsReference && !referenceEl.files[0]) { setStatus('Choose reference audio.', true); return; }
+    if (mode === 'zero_shot' && !zeroSaved && !promptEl.value.trim()) { setStatus('Enter the reference transcript.', true); return; }
+    if (mode === 'instruct2' && !instructEl.value.trim()) { setStatus('Enter the voice attributes.', true); return; }
+
+    const form = new FormData();
+    form.append('tts_text', text);
+    form.append('mode', mode);
+    const appendValue = (key, element) => {
+      const value = element.value.trim();
+      if (value !== '') form.append(key, value);
+    };
+    appendValue('seed', seedEl);
+    if (languageEl.value !== '') form.append('language', languageEl.value);
+    if (flowStepsEl.value !== 'auto') form.append('flow_steps', flowStepsEl.value);
+    appendValue('target_tokens', targetTokensEl);
+    appendValue('boundary_overlap_ms', boundaryOverlapEl);
+    const savedVoice = mode === 'zero_shot' || mode === 'cross_lingual';
+    form.append('spk_id', savedVoice ? savedEl.value : '');
+    form.append('default_voice', savedVoice && savedEl.value === '' ? 'off' : 'auto');
+    if (mode === 'zero_shot' && !zeroSaved) form.append('prompt_text', promptEl.value.trim());
+    if (mode === 'instruct2') form.append('instruct_text', instructEl.value.trim());
+    if (needsReference) form.append('prompt_wav', referenceEl.files[0]);
+
+    generateBtn.disabled = true;
+    pauseBtn.disabled = true;
+    stopBtn.disabled = false;
+    setStatus('Preparing session…');
+    segmentEl.textContent = '';
+    bufferBar.style.width = '0%';
+    let context;
+    try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      context = new AudioContextClass();
+      context.resume().catch(() => {});
+    } catch (error) {
+      generateBtn.disabled = false;
+      stopBtn.disabled = true;
+      setStatus('Web Audio is not available in this browser.', true);
+      return;
+    }
+    player = {
+      ws: null, context, sampleRate: 24000, queue: [], queuedSamples: 0, sources: new Set(),
+      started: false, paused: false, stopping: false, nextTime: 0, target: startTargetSeconds(),
+      nextShrinkAt: 0, segmentIndex: -1, segmentsTotal: 0, serverDone: false, timer: null, abort: null,
+      playedAt: null, lastUnderrunAt: null, hadUnderrun: false, hadEarlyUnderrun: false,
+      startMode: effectiveStartMode(),
+    };
+    const state = player;
+    state.abort = new AbortController();
+    try {
+      const response = await fetch('/longform/sessions', { method: 'POST', body: form, signal: state.abort.signal });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || 'Could not create a session.');
+      if (player !== state) return;
+      state.sampleRate = data.sample_rate || state.sampleRate;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${protocol}//${window.location.host}/ws/longform/${encodeURIComponent(data.session_id)}`);
+      socket.binaryType = 'arraybuffer';
+      state.ws = socket;
+      socket.onopen = () => { pauseBtn.disabled = false; setStatus('Connected, waiting for audio…'); };
+      socket.onmessage = (event) => {
+        if (player !== state) return;
+        if (typeof event.data === 'string') {
+          try { onServerEvent(JSON.parse(event.data)); } catch (error) { console.error(error); }
+        } else {
+          enqueueAudio(event.data);
+        }
+      };
+      socket.onerror = () => {
+        if (player !== state || state.stopping || state.serverDone) return;
+        cleanupPlayer(true);
+        setStatus('Connection error.', true);
+      };
+      socket.onclose = () => {
+        if (player !== state || state.stopping || state.serverDone) return;
+        cleanupPlayer(true);
+        setStatus('Connection closed before synthesis finished.', true);
+      };
+      state.timer = window.setInterval(() => {
+        if (player !== state) return;
+        const seconds = bufferedSeconds();
+        bufferBar.style.width = `${Math.min(100, (seconds / Math.max(4, player.target * 2)) * 100)}%`;
+        pump();
+      }, 100);
+    } catch (error) {
+      if (player === state) {
+        cleanupPlayer(true);
+        setStatus(error.message || 'Could not start synthesis.', true);
+      }
+    }
+  }
+
+  async function saveVoice() {
+    const name = voiceNameEl.value.trim();
+    if (!name) { setStatus('Enter a name for the voice.', true); return; }
+    if (!referenceEl.files[0]) { setStatus('Choose reference audio to save.', true); return; }
+    if (!promptEl.value.trim()) { setStatus('Enter the reference transcript.', true); return; }
+    const body = new FormData();
+    body.append('spk_id', name);
+    body.append('prompt_text', promptEl.value.trim());
+    body.append('prompt_wav', referenceEl.files[0]);
+    saveVoiceBtn.disabled = true;
+    try {
+      const response = await fetch('/longform/voices', { method: 'POST', body });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || 'Could not save the voice.');
+      options.saved_voices = data.saved_voices || [];
+      refreshSavedVoiceChoices(name);
+      voiceNameEl.value = '';
+      setStatus(`Voice saved: ${name}.`);
+    } catch (error) {
+      setStatus(error.message, true);
+    } finally {
+      saveVoiceBtn.disabled = false;
+    }
+  }
+
+  async function deleteVoice() {
+    const name = savedEl.value;
+    if (!name) { setStatus('Select a saved voice to delete.', true); return; }
+    if (!window.confirm(`Delete the saved voice "${name}"? This cannot be undone.`)) return;
+    deleteVoiceBtn.disabled = true;
+    try {
+      const response = await fetch(`/longform/voices/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || 'Could not delete the voice.');
+      options.saved_voices = data.saved_voices || [];
+      options.default_voice = data.default_voice || '';
+      refreshSavedVoiceChoices('');
+      setStatus(`Voice deleted: ${name}.`);
+    } catch (error) {
+      setStatus(error.message, true);
+    } finally {
+      deleteVoiceBtn.disabled = false;
+    }
+  }
+
+  generateBtn.addEventListener('click', startGeneration);
+  resetSettingsBtn.addEventListener('click', applySettingsDefaults);
+  saveVoiceBtn.addEventListener('click', saveVoice);
+  deleteVoiceBtn.addEventListener('click', deleteVoice);
+  setDefaultBtn.addEventListener('click', async () => {
+    const target = savedEl.value === (options.default_voice || '') ? '' : savedEl.value;
+    const body = new FormData();
+    body.append('spk_id', target);
+    setDefaultBtn.disabled = true;
+    try {
+      const response = await fetch('/longform/default-voice', { method: 'POST', body });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || 'Could not save the default voice.');
+      options.default_voice = data.default_voice || '';
+      renderDefaultVoice();
+      setStatus(options.default_voice ? `Default voice: ${options.default_voice}.` : 'Default voice cleared.');
+    } catch (error) {
+      setStatus(error.message, true);
+    } finally {
+      setDefaultBtn.disabled = false;
+    }
+  });
+  pauseBtn.addEventListener('click', async () => {
+    if (!player) return;
+    if (player.paused) {
+      player.paused = false;
+      await player.context.resume();
+      pauseBtn.textContent = 'Pause';
+      setStatus('Playing.');
+      pump();
+    } else {
+      player.paused = true;
+      await player.context.suspend();
+      pauseBtn.textContent = 'Resume';
+      setStatus('Paused.');
+    }
+  });
+  stopBtn.addEventListener('click', () => {
+    cleanupPlayer(true);
+    setStatus('Stopped.');
+    segmentEl.textContent = '';
+  });
+  window.addEventListener('beforeunload', () => cleanupPlayer(false));
+  modeEl.addEventListener('change', updateVisibility);
+  savedEl.addEventListener('change', () => { updateVisibility(); renderDefaultVoice(); });
+  loadOptions();
+})();
+</script>
+</body>
+</html>

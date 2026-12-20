@@ -25,13 +25,15 @@ Usage:
 
 import argparse
 import logging
-from typing import Any, Dict
+import threading
+from typing import Any, Dict, Optional
 
 import gradio as gr
 import numpy as np
 import torch
 
 from omnivoice import OmniVoice, OmniVoiceGenerationConfig
+from omnivoice.cli.longform import LongformError
 from omnivoice.utils.common import get_best_device
 from omnivoice.utils.lang_map import LANG_NAMES, lang_display_name
 
@@ -39,6 +41,12 @@ from omnivoice.utils.lang_map import LANG_NAMES, lang_display_name
 # Language list — all 600+ supported languages
 # ---------------------------------------------------------------------------
 _ALL_LANGUAGES = ["Auto"] + sorted(lang_display_name(n) for n in LANG_NAMES)
+
+# First entry of the saved-voice dropdown: synthesize from the uploaded
+# reference audio instead of a stored profile.
+USE_REFERENCE_AUDIO = "Use reference audio"
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +123,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--device", default=None, help="Device to use. Auto-detected if not specified."
     )
-    parser.add_argument("--ip", default="0.0.0.0", help="Server IP (default: 0.0.0.0).")
+    parser.add_argument(
+        "--ip", default="127.0.0.1", help="Server IP (default: 127.0.0.1)."
+    )
     parser.add_argument(
         "--port", type=int, default=7860, help="Server port (default: 7860)."
     )
@@ -123,6 +133,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--root-path",
         default=None,
         help="Root path for reverse proxy.",
+    )
+    parser.add_argument(
+        "--voices-dir",
+        default="voices",
+        help="Directory for saved voice profiles (created if missing).",
     )
     parser.add_argument(
         "--share", action="store_true", default=False, help="Create public link."
@@ -144,6 +159,46 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 # ---------------------------------------------------------------------------
+# Saved voices
+# ---------------------------------------------------------------------------
+
+
+def saved_voice_choices(voice_store):
+    """Dropdown options: the uploaded reference audio, then every stored voice."""
+    return [(USE_REFERENCE_AUDIO, "")] + [(name, name) for name in voice_store.names()]
+
+
+def save_voice(voice_store, model, name, ref_audio, ref_text, inference_lock=None):
+    """Build a ``VoiceClonePrompt`` from the reference clip and store it.
+
+    Raises ``LongformError`` with a user-facing message on invalid input.
+    """
+    from omnivoice.cli.longform import create_saved_voice
+
+    name = (name or "").strip()
+    if not name:
+        raise LongformError("Enter a name for the voice.")
+    if voice_store.exists(name):
+        raise LongformError("That voice name already exists. Choose a different name.")
+    if not ref_audio:
+        raise LongformError("Upload a reference audio.")
+    ref_text = (ref_text or "").strip()
+    if not ref_text and getattr(model, "_asr_pipe", None) is None:
+        raise LongformError("Enter the transcript of the reference audio.")
+    prompt = create_saved_voice(model, ref_audio, ref_text or None, inference_lock)
+    voice_store.save(name, prompt)
+    return prompt
+
+
+def delete_voice(voice_store, name):
+    """Remove one stored voice; raises ``LongformError`` when nothing is selected."""
+    name = (name or "").strip()
+    if not name:
+        raise LongformError("Select a saved voice to delete.")
+    voice_store.delete(name)
+
+
+# ---------------------------------------------------------------------------
 # Build demo
 # ---------------------------------------------------------------------------
 
@@ -152,6 +207,8 @@ def build_demo(
     model: OmniVoice,
     checkpoint: str,
     generate_fn=None,
+    inference_lock: Optional[threading.Lock] = None,
+    voice_store=None,
 ) -> gr.Blocks:
     sampling_rate = model.sampling_rate
 
@@ -170,6 +227,7 @@ def build_demo(
         postprocess_output,
         mode,
         ref_text=None,
+        saved_voice="",
     ):
         if not text or not text.strip():
             return None, "Please enter the text to synthesize."
@@ -194,18 +252,47 @@ def build_demo(
             kw["duration"] = float(duration)
 
         if mode == "clone":
-            if not ref_audio:
-                return None, "Please upload a reference audio."
-            kw["voice_clone_prompt"] = model.create_voice_clone_prompt(
-                ref_audio=ref_audio,
-                ref_text=ref_text,
-            )
+            if saved_voice:
+                if voice_store is None:
+                    return None, "The selected saved voice is not available."
+                try:
+                    kw["voice_clone_prompt"] = voice_store.load(saved_voice)
+                except Exception:
+                    return (
+                        None,
+                        (
+                            "The selected saved voice is not available. "
+                            "Select another voice or use reference audio."
+                        ),
+                    )
+            else:
+                if not ref_audio:
+                    return None, "Please upload a reference audio."
+
+                def _create_prompt():
+                    return model.create_voice_clone_prompt(
+                        ref_audio=ref_audio,
+                        ref_text=ref_text,
+                    )
+
+                try:
+                    if inference_lock is not None:
+                        with inference_lock:
+                            kw["voice_clone_prompt"] = _create_prompt()
+                    else:
+                        kw["voice_clone_prompt"] = _create_prompt()
+                except Exception as e:
+                    return None, f"Error: {type(e).__name__}: {e}"
 
         if instruct and instruct.strip():
             kw["instruct"] = instruct.strip()
 
         try:
-            audio = model.generate(**kw)
+            if inference_lock is not None:
+                with inference_lock:
+                    audio = model.generate(**kw)
+            else:
+                audio = model.generate(**kw)
         except Exception as e:
             return None, f"Error: {type(e).__name__}: {e}"
 
@@ -335,6 +422,34 @@ by Xiaomi AI Lab Next-gen Kaldi team.
                             placeholder="Transcript of the reference audio. Leave empty"
                             " to auto-transcribe via ASR models.",
                         )
+                        if voice_store is not None:
+                            with gr.Group():
+                                with gr.Row():
+                                    vc_saved_voice = gr.Dropdown(
+                                        choices=saved_voice_choices(voice_store),
+                                        value="",
+                                        label="Saved voice / 保存的语音",
+                                        scale=3,
+                                        allow_custom_value=False,
+                                        interactive=True,
+                                        info=(
+                                            "Pick a saved voice to synthesize without "
+                                            "a reference audio, or keep "
+                                            f"{USE_REFERENCE_AUDIO}."
+                                        ),
+                                    )
+                                with gr.Row():
+                                    vc_voice_name = gr.Textbox(
+                                        label="Voice name / 语音名称",
+                                        placeholder="Name for a new saved voice",
+                                        scale=2,
+                                    )
+                                    vc_save_btn = gr.Button(
+                                        "Save voice / 保存语音", scale=1
+                                    )
+                                    vc_delete_btn = gr.Button(
+                                        "Delete voice / 删除语音", scale=1
+                                    )
                         vc_lang = _lang_dropdown("Language (optional) / 语种 (可选)")
                         with gr.Accordion("Instruct (optional)", open=False):
                             vc_instruct = gr.Textbox(label="Instruct", lines=2)
@@ -356,8 +471,39 @@ by Xiaomi AI Lab Next-gen Kaldi team.
                         vc_status = gr.Textbox(label="Status / 状态", lines=2)
 
                 def _clone_fn(
-                    text, lang, ref_aud, ref_text, instruct, ns, gs, dn, sp, du, pp, po
+                    text,
+                    lang,
+                    ref_aud,
+                    ref_text,
+                    instruct,
+                    ns,
+                    gs,
+                    dn,
+                    sp,
+                    du,
+                    pp,
+                    po,
+                    saved_voice="",
                 ):
+                    # External wrappers (generate_fn) may not accept the extra
+                    # argument; only pass it when a saved voice is selected.
+                    if saved_voice:
+                        return _gen(
+                            text,
+                            lang,
+                            ref_aud,
+                            instruct,
+                            ns,
+                            gs,
+                            dn,
+                            sp,
+                            du,
+                            pp,
+                            po,
+                            mode="clone",
+                            ref_text=ref_text or None,
+                            saved_voice=saved_voice,
+                        )
                     return _gen(
                         text,
                         lang,
@@ -389,9 +535,88 @@ by Xiaomi AI Lab Next-gen Kaldi team.
                         vc_du,
                         vc_pp,
                         vc_po,
-                    ],
+                    ]
+                    + ([vc_saved_voice] if voice_store is not None else []),
                     outputs=[vc_audio, vc_status],
+                    api_name="generate_clone",
                 )
+
+                if voice_store is not None:
+
+                    def _do_save_voice(name, ref_aud, ref_text):
+                        name = (name or "").strip()
+                        try:
+                            prompt = save_voice(
+                                voice_store,
+                                model,
+                                name,
+                                ref_aud,
+                                ref_text,
+                                inference_lock,
+                            )
+                        except LongformError as e:
+                            raise gr.Error(str(e)) from e
+                        except Exception:
+                            logger.exception("Failed to save voice profile")
+                            raise gr.Error(
+                                "Could not save the voice. Check the reference "
+                                "audio and write access to the voices folder."
+                            )
+                        gr.Info("Voice saved.")
+                        return (
+                            gr.Dropdown(
+                                choices=saved_voice_choices(voice_store),
+                                value=name,
+                            ),
+                            prompt.ref_text or "",
+                            "Voice saved.",
+                        )
+
+                    def _do_delete_voice(saved_voice):
+                        try:
+                            delete_voice(voice_store, saved_voice)
+                        except LongformError as e:
+                            raise gr.Error(str(e)) from e
+                        except Exception:
+                            logger.exception("Failed to delete voice profile")
+                            raise gr.Error(
+                                "Could not delete the voice. Check write access "
+                                "to the voices folder."
+                            )
+                        gr.Info("Voice deleted.")
+                        return (
+                            gr.Dropdown(
+                                choices=saved_voice_choices(voice_store),
+                                value="",
+                            ),
+                            "Voice deleted.",
+                        )
+
+                    def _refresh_saved_voices():
+                        return gr.Dropdown(
+                            choices=saved_voice_choices(voice_store),
+                            value="",
+                        )
+
+                    vc_save_btn.click(
+                        _do_save_voice,
+                        inputs=[vc_voice_name, vc_ref_audio, vc_ref_text],
+                        outputs=[vc_saved_voice, vc_ref_text, vc_status],
+                        api_name="save_voice",
+                    )
+                    vc_delete_btn.click(
+                        _do_delete_voice,
+                        inputs=[vc_saved_voice],
+                        outputs=[vc_saved_voice, vc_status],
+                        api_name="delete_voice",
+                    )
+                    demo.load(
+                        _refresh_saved_voices,
+                        inputs=[],
+                        outputs=[vc_saved_voice],
+                        api_name=False,
+                        queue=False,
+                    )
 
             # ==============================================================
             # Voice Design
@@ -522,7 +747,11 @@ def main(argv=None) -> int:
     )
     print("Model loaded.")
 
-    demo = build_demo(model, checkpoint)
+    from omnivoice.cli.longform import VoiceStore
+
+    voice_store = VoiceStore(args.voices_dir)
+
+    demo = build_demo(model, checkpoint, voice_store=voice_store)
 
     demo.queue().launch(
         server_name=args.ip,

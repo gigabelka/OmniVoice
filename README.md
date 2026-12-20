@@ -122,7 +122,7 @@ uv sync
 
 Try OmniVoice without coding:
 
-- Launch the local web UI: `omnivoice-demo --ip 0.0.0.0 --port 50000`
+- Launch the local web UI: `omnivoice-demo --ip 127.0.0.1 --port 50000`
 
 - Or try it directly on [HuggingFace Space](https://huggingface.co/spaces/k2-fsa/OmniVoice)
 
@@ -276,21 +276,43 @@ audio = model.generate(
 
 ## Command-Line Tools
 
-Three CLI entry points are provided. The CLI tools support all features available in the Python API (voice cloning, voice design, auto voice, generation parameters, etc.) — all controlled via command-line arguments.
+Four CLI entry points are provided. The CLI tools support all features available in the Python API (voice cloning, voice design, auto voice, generation parameters, etc.) — all controlled via command-line arguments.
 
 | Command | Description | Source |
 |---|---|---|
 | `omnivoice-demo` | Interactive Gradio web demo | [omnivoice/cli/demo.py](omnivoice/cli/demo.py) |
+| `omnivoice-server` | Long-form HTTP server (streaming API + web player) | [omnivoice/cli/server.py](omnivoice/cli/server.py) |
 | `omnivoice-infer` | Single-item inference | [omnivoice/cli/infer.py](omnivoice/cli/infer.py) |
 | `omnivoice-infer-batch` | Batch inference across multiple GPUs | [omnivoice/cli/infer_batch.py](omnivoice/cli/infer_batch.py) |
 
 ### Demo
 
 ```bash
-omnivoice-demo --ip 0.0.0.0 --port 50000
+omnivoice-demo --ip 127.0.0.1 --port 50000
 ```
 
-Provides a web UI for voice cloning and voice design. See `omnivoice-demo --help` for all options.
+Provides a web UI for voice cloning and voice design. Reference voices can be stored and
+reused: in the Voice Clone tab, enter a name and click **Save voice** to store the reference
+audio as a profile in the `voices/` directory (configurable with `--voices-dir`); the profile
+can then be selected in the **Saved voice** dropdown for synthesis without uploading the
+reference again, and removed with **Delete voice**. Saved voices are shared with the
+long-form server when both point at the same `voices/` directory.
+See `omnivoice-demo --help` for all options.
+
+### Long-form Server
+
+```bash
+omnivoice-server --ip 127.0.0.1 --port 50000
+```
+
+Serves long texts with continuous playback: the text is split into segments and synthesized
+ahead while raw PCM audio streams to the client. The HTTP/WebSocket API and the web player at
+`/longform` follow the CosyVoice long-form protocol, so existing CosyVoice clients (such as
+the DeepSeek Harness voice-dialog plugin) work with this server unchanged — see
+[LONGFORM.md](LONGFORM.md) for the full reference, including saved-voice management
+(`POST /longform/voices`, `DELETE /longform/voices/{spk_id}`, default voice). The Gradio demo
+remains available at `/`; saved voice profiles live in the `voices/` directory.
+See `omnivoice-server --help` for all options.
 
 ### Single Inference
 

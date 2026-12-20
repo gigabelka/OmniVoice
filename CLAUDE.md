@@ -18,12 +18,13 @@ OmniVoice: multilingual zero-shot TTS built on a masked-diffusion language model
 - Ruff lint ignores: `F401, E402, F403, F841, E741`.
 
 **Tests**
-- Only suite: `tests/test_lora.py`. pytest is not a declared dependency — `pip install pytest` first.
+- Suites: `tests/test_longform.py` (long-form server, runs without model weights) and `tests/test_lora.py`. pytest is not a declared dependency — `pip install pytest` first.
+- `pytest tests/test_longform.py` — segmentation, settings parsing, voice store, and the HTTP/WS API via `TestClient` with a fake model.
 - `pytest tests/test_lora.py` — every test is skipped unless `OMNIVOICE_TEST_MODEL_PATH` points at a local OmniVoice model directory (it loads real weights).
-- Single test: `pytest tests/test_lora.py::test_training_config_lora_defaults`.
+- Single test: `pytest tests/test_longform.py::test_split_phrases_decimal_and_abbreviations`.
 
 **Inference CLIs** (installed entry points)
-- `omnivoice-infer` — single item; `omnivoice-infer-batch` — multi-GPU batch from a JSONL test list; `omnivoice-demo` — Gradio UI; `omnivoice-merge-lora` — merge a LoRA adapter into a base checkpoint.
+- `omnivoice-infer` — single item; `omnivoice-infer-batch` — multi-GPU batch from a JSONL test list; `omnivoice-demo` — Gradio UI; `omnivoice-merge-lora` — merge a LoRA adapter into a base checkpoint; `omnivoice-server` — long-form HTTP server (CosyVoice-compatible API + Gradio demo on `/`).
 
 **Data prep** (run as modules)
 - `python -m omnivoice.scripts.extract_audio_tokens --input_jsonl … --tar_output_pattern … --jsonl_output_pattern … --tokenizer_path bosonai/higgs-audio-v2-tokenizer`
@@ -73,6 +74,12 @@ JSONL manifest (`id`, `audio_path`, `text`, optional `language_id`) → `extract
 ### Batch inference and acceleration
 - `cli/infer_batch.py` spawns `nj_per_gpu` worker processes per GPU (`spawn` start method) and clusters samples by estimated duration into batches.
 - `models/omnivoice_flashinfer.py` patches attention and the generation forward in place via `apply_flashinfer(model)`; CUDA graphs are intended for batch 1.
+
+### Long-form server (`omnivoice/cli/longform.py`, `omnivoice/api/longform.py`, `omnivoice/cli/server.py`)
+- `omnivoice-server` serves the CosyVoice-compatible long-form protocol documented in `LONGFORM.md` (routes `/longform/options`, `/longform/sessions`, `/longform/stream`, `/longform/default-voice`, `WS /ws/longform/{id}`, plus voice management `POST/DELETE /longform/voices`) and mounts the Gradio demo on `/` (shared `threading.Lock` serializes GPU access between them).
+- Engine: `split_phrases` + `plan_segments` split text by sentence boundaries into segments bounded by `target_tokens` (text tokens, 32–240) and ~30 s of estimated audio; `LongformSession` synthesizes segments in a worker thread with credit-based flow control, boundary crossfade, adaptive decoding steps (32 ↔ 16 after an underrun), and per-segment retry with a re-seeded generation.
+- Voices: `VoiceStore` keeps profiles as `voices/<name>.pt` files (`VoiceClonePrompt.save()/load()`); `voices/longform_default_voice.json` holds the default voice. The client plugin `dhs-plugins/dsh-voice-dialog` connects to this server unchanged.
+- The Gradio demo's Voice Clone tab uses the same `VoiceStore` (`build_demo(..., voice_store=...)`): **Save voice / Delete voice / Saved voice** dropdown read and write the same `voices/` directory as the long-form API.
 
 ## Conventions
 - Every source file starts with the Apache-2.0 header (`Copyright 2026 Xiaomi Corp.`); keep it on new files.
