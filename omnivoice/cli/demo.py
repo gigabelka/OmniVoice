@@ -20,7 +20,7 @@ Gradio demo for OmniVoice.
 Supports voice cloning and voice design.
 
 Usage:
-    omnivoice-demo --model /path/to/checkpoint --port 8000
+    omnivoice-demo --model /path/to/checkpoint --port 50000
 """
 
 import argparse

@@ -122,7 +122,7 @@ uv sync
 
 Try OmniVoice without coding:
 
-- Launch the local web UI: `omnivoice-demo --ip 0.0.0.0 --port 8001`
+- Launch the local web UI: `omnivoice-demo --ip 0.0.0.0 --port 50000`
 
 - Or try it directly on [HuggingFace Space](https://huggingface.co/spaces/k2-fsa/OmniVoice)
 
@@ -287,7 +287,7 @@ Three CLI entry points are provided. The CLI tools support all features availabl
 ### Demo
 
 ```bash
-omnivoice-demo --ip 0.0.0.0 --port 8001
+omnivoice-demo --ip 0.0.0.0 --port 50000
 ```
 
 Provides a web UI for voice cloning and voice design. See `omnivoice-demo --help` for all options.
