@@ -19,6 +19,7 @@
 
 import json
 import tempfile
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -29,7 +30,11 @@ from starlette.websockets import WebSocketDisconnect
 
 from omnivoice.api.longform import LongformManager, build_longform_router
 from omnivoice.cli.longform import (
+    MAX_SEGMENT_SECONDS,
     LongformError,
+    LongformSession,
+    LongformSettings,
+    PlannedSegment,
     VoiceStore,
     parse_longform_settings,
     plan_segments,
@@ -196,6 +201,75 @@ def test_plan_segments_cjk_split_fallback():
     text = "这" * 60 + "。"
     segments = plan_segments([text], lambda t: len(t), target_tokens=20)
     assert all(len(s) <= 21 for s in segments)
+
+
+def test_plan_segments_respects_max_segment_seconds():
+    # Segments are capped at 15 s of estimated audio: one masked-diffusion pass
+    # over 20-30 s of multi-sentence text can drop words.
+    assert MAX_SEGMENT_SECONDS == 15.0
+    phrases = ["aaaa."] * 10
+    segments = plan_segments(
+        phrases,
+        lambda t: 1,
+        target_tokens=1000,
+        measure_seconds=lambda t: 5.0,
+        max_seconds=MAX_SEGMENT_SECONDS,
+    )
+    assert len(segments) >= 4
+    assert all(segment.count("aaaa.") <= 3 for segment in segments)
+
+
+# ---------------------------------------------------------------------------
+# Segment audio emission: crossfade only at segment boundaries
+# ---------------------------------------------------------------------------
+
+
+def _sine_session(boundary_overlap_ms):
+    request = SimpleNamespace(sample_rate=24000, est_seconds=[3.0])
+    settings = LongformSettings(seed=1, boundary_overlap_ms=boundary_overlap_ms)
+    return LongformSession(request, settings=settings)
+
+
+def _drained_audio(session):
+    pcm = b"".join(payload for kind, payload in session.events if kind == "audio")
+    return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32767.0
+
+
+def _sine(seconds, freq):
+    t = np.arange(int(24000 * seconds), dtype=np.float32) / 24000
+    return np.sin(2 * np.pi * freq * t).astype(np.float32)
+
+
+def test_emit_segment_keeps_samples_within_segment():
+    """A single segment passes the frame pipeline without sample loss."""
+    session = _sine_session(boundary_overlap_ms=10)
+    sine = _sine(3.0, 220)
+    session._synthesize_with_retries = lambda segment, steps: sine.copy()
+    session._emit_segment(PlannedSegment(0, "x"), final_segment=True, steps=32)
+    out = _drained_audio(session)
+    assert len(out) == len(sine)
+    np.testing.assert_allclose(out, sine, atol=1e-3)
+
+
+def test_emit_segment_crossfades_only_at_boundary():
+    """Two segments lose exactly `overlap` samples, only at their junction."""
+    session = _sine_session(boundary_overlap_ms=10)
+    first, second = _sine(1.0, 220), _sine(1.0, 440)
+    overlap = session._boundary_overlap
+    audio = iter([first, second])
+    session._synthesize_with_retries = lambda segment, steps: next(audio)
+    session._emit_segment(PlannedSegment(0, "x"), final_segment=False, steps=32)
+    session._emit_segment(PlannedSegment(1, "y"), final_segment=True, steps=32)
+    out = _drained_audio(session)
+    assert len(out) == len(first) + len(second) - overlap
+    # Everything before the junction is the first segment, unchanged.
+    np.testing.assert_allclose(
+        out[: len(first) - overlap], first[: len(first) - overlap], atol=1e-3
+    )
+    # The junction itself was cross-faded, not just concatenated or dropped.
+    seam = out[len(first) - overlap : len(first)]
+    assert np.max(np.abs(seam - first[len(first) - overlap :])) > 0.01
+    assert np.max(np.abs(seam - second[:overlap])) > 0.01
 
 
 # ---------------------------------------------------------------------------

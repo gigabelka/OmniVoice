@@ -66,7 +66,11 @@ MAX_SEED = 2**31 - 1
 FAST_MODE_STABLE_SECONDS = 30.0
 SYNTH_ATTEMPTS = 5
 FRAME_SECONDS = 0.25
-MAX_SEGMENT_SECONDS = 30.0
+# Segments are capped well below the 30 s generation limit: in one masked-diffusion
+# pass the model reads multi-sentence segments of 20-30 s unreliably and can drop
+# words. 15 s (3-4 sentences) matches the chunk size the model's own chunked
+# generation uses and measured clean on Whisper word recall (32 and 16 steps).
+MAX_SEGMENT_SECONDS = 15.0
 SAMPLING_LIMITS = {
     "top_p": (0.05, 1.0),
     "top_k": (1, 100),
@@ -861,6 +865,10 @@ class LongformSession:
         self.started = False
         self.terminal = False
         self._carry = None
+        # True when self._carry holds the tail of a finished segment and must
+        # cross-fade onto the next segment; False while it is a mid-segment
+        # frame tail that rejoins the next frame unchanged.
+        self._carry_is_boundary = False
         self._cleanup_lock = threading.Lock()
         self._released = False
         self._thread = None
@@ -1038,7 +1046,8 @@ class LongformSession:
         samples = self._synthesize_with_retries(segment, steps)
         if samples is None:
             return
-        frame_size = max(1, int(round(self.sample_rate * FRAME_SECONDS)))
+        frame_size = max(1, round(self.sample_rate * FRAME_SECONDS))
+        overlap = self._boundary_overlap
         offset = 0
         while offset < samples.size:
             if not self._wait_for_turn():
@@ -1046,19 +1055,26 @@ class LongformSession:
             chunk = samples[offset : offset + frame_size]
             offset += chunk.size
             if self._carry is not None:
-                chunk = self._crossfade(self._carry, chunk)
+                if self._carry_is_boundary:
+                    # Segment boundary: blend the previous segment's tail in.
+                    chunk = self._crossfade(self._carry, chunk)
+                else:
+                    # Mid-segment frame tail: rejoin it unchanged so no
+                    # samples are re-weighted or dropped inside a segment.
+                    chunk = np.concatenate([self._carry, chunk])
                 self._carry = None
-            overlap = self._boundary_overlap
+                self._carry_is_boundary = False
             if overlap == 0:
                 self._emit_audio(chunk)
                 continue
-            if self._carry is not None:
-                chunk = np.concatenate([self._carry, chunk])
+            # Hold back the last `overlap` samples; they join the next frame
+            # (same segment) or cross-fade into the next segment's head.
             if chunk.size > overlap:
                 self._emit_audio(chunk[:-overlap])
                 self._carry = chunk[-overlap:].copy()
             else:
                 self._carry = chunk
+        self._carry_is_boundary = self._carry is not None
         if final_segment and not self.cancelled and self._carry is not None:
             self._emit_audio(self._carry)
             self._carry = None

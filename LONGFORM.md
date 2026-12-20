@@ -169,7 +169,7 @@ entirely to do the same.
 | `default_voice` | text | `auto` | `auto` \| `off` | `off` disables the server-side default voice for this request. |
 | `seed` | int | random | 0…2147483647 | Random seed. **Omit for a random seed**; the used value is returned in `settings.seed`. |
 | `lead_seconds` | float | 90 | 1…120 | Initial synthesis credit in seconds of audio (see [flow control](#8-flow-control-credits)). |
-| `target_tokens` | int | 120 | 32…240 | Segment size in text tokens. Larger = better prosody context, slower first audio. |
+| `target_tokens` | int | 120 | 32…240 | Segment size in text tokens. Larger = better prosody context, slower first audio. A segment is additionally capped at ~15 s of estimated audio. |
 | `boundary_overlap_ms` | float | 10 | 0…50 | Crossfade between segments in milliseconds. 0 disables. |
 | `flow_steps` | int | adaptive | 4…64 | Decoding steps. Adaptive mode runs 32 and temporarily drops to 16 after a client underrun. |
 | `language` | text | auto | — | Language name or code (e.g. `English`, `ru`, `zh`). Empty = auto-detect. |
@@ -454,7 +454,7 @@ server between events is normal — synthesis of a segment can take tens of seco
   ([section 3](#3-saving-and-deleting-voices)), prefer short clips as well.
 - **Text boundaries.** Sentence splits respect `…`, closing quotes/brackets and line breaks;
   a dot inside `1.5`, `2.0.1`, `03.05.2026` or `example.com` does not end a sentence. If one
-  phrase still exceeds `target_tokens` (or ~30 s of estimated audio), it is split at clause
+  phrase still exceeds `target_tokens` (or ~15 s of estimated audio), it is split at clause
   boundaries, then spaces, then characters, so no planned segment exceeds both budgets.
 - **Numbers** are read by the model itself; the server does not rewrite them into words.
 
